@@ -1,6 +1,6 @@
 # ================================================================
 # BID3000 - Online Retail II (UCI)
-# ETL for FactSales → PostgreSQL
+# ETL for DimProduct → PostgreSQL
 # ================================================================
 
 import pandas as pd
@@ -10,12 +10,12 @@ import numpy as np
 # ---------------------------------------------------------------
 # 1️⃣ Database Configuration
 # ---------------------------------------------------------------
-DB_USER = "postgres"       # pgAdmin username
-DB_PASS = "1234"           # pgAdmin password
+DB_USER = "postgres"       
+DB_PASS = "1234"           
 DB_HOST = "localhost"
 DB_PORT = "5432"
-DB_NAME = "online_retail_dw"   # database name (ikke skjema)
-SCHEMA   = "public"            # ⬅️ bytt til "online_retail_dw" hvis dims/tabeller ligger der
+DB_NAME = "online_retail_dw"   
+SCHEMA   = "public"
 
 CSV_PATH = r"C:\Users\maanm\OneDrive - USN\USN 3 året\BID3000\Hjemme eksamen\Eksamen codes\Online reatail.csv"
 
@@ -29,188 +29,93 @@ engine = create_engine(
 print(f"✅ Connected to PostgreSQL database: {DB_NAME}")
 
 # ---------------------------------------------------------------
-# 3️⃣ Read CSV Safely
+# 3️⃣ Read CSV File
 # ---------------------------------------------------------------
 print("📥 Reading CSV file...")
 df = pd.read_csv(CSV_PATH, sep=None, engine="python", encoding="ISO-8859-1")
-# Normaliser kolonnenavn (fjern mellomrom)
 df.columns = [c.strip().replace(" ", "") for c in df.columns]
 print(f"✅ CSV loaded with {len(df)} rows and {len(df.columns)} columns")
-# Forventede kolonner etter normalisering:
-# Invoice, StockCode, Description, Quantity, InvoiceDate, Price, CustomerID, Country
 
 # ---------------------------------------------------------------
-# 4️⃣ Validate required columns
+# 4️⃣ Validate and Clean Data
 # ---------------------------------------------------------------
-required = {"Invoice", "StockCode", "Quantity", "InvoiceDate", "Price", "CustomerID", "Country"}
-missing = required - set(df.columns)
-if missing:
-    raise ValueError(f"❌ Missing required columns in CSV: {missing}")
+print("🧹 Cleaning product data...")
 
-# ---------------------------------------------------------------
-# 5️⃣ Clean & prepare base fields
-# ---------------------------------------------------------------
-print("🧹 Cleaning base fields...")
+if "StockCode" not in df.columns or "Description" not in df.columns:
+    raise ValueError("❌ Missing required columns 'StockCode' or 'Description' in CSV.")
 
-# Typer og trimming
-df["Invoice"]    = df["Invoice"].astype(str).str.strip()
-df["StockCode"]  = df["StockCode"].astype(str).str.strip()
-df["Country"]    = df["Country"].astype(str).str.strip()
-df["CustomerID"] = pd.to_numeric(df["CustomerID"], errors="coerce").astype("Int64")
-
-# Quantity og Price
-df["Quantity"]   = pd.to_numeric(df["Quantity"], errors="coerce").fillna(0).astype(int)
-df["UnitPrice"]  = pd.to_numeric(df["Price"], errors="coerce")
-df.drop(columns=["Price"], inplace=True)
-
-# Dato
-df["InvoiceDate"] = pd.to_datetime(df["InvoiceDate"], errors="coerce")
-df = df.dropna(subset=["InvoiceDate"])  # dropp rader uten gyldig dato
-
-# Kalkuler Revenue
-df["Revenue"] = (df["Quantity"] * df["UnitPrice"]).astype(float)
-
-# Konstruer DateKey (YYYYMMDD) for join mot DimDate
-df["DateKey"] = df["InvoiceDate"].dt.strftime("%Y%m%d").astype(int)
+df["StockCode"] = df["StockCode"].astype(str).str.strip()
+df["Description"] = df["Description"].fillna("Unknown Product").astype(str).str.strip()
 
 # ---------------------------------------------------------------
-# 6️⃣ Load dimension lookups from DB
+# 5️⃣ Create Unique DimProduct Table
 # ---------------------------------------------------------------
-print("📚 Loading dimension keys from database...")
-
-with engine.begin() as con:
-    # DimCustomer: antagelse: CustomerKey = CustomerID (vanlig i denne oppgaven)
-    cust_rows = con.execute(text(f"SELECT CustomerKey FROM {SCHEMA}.dimcustomer")).fetchall()
-    customer_keys = set([r[0] for r in cust_rows])
-
-    # DimProduct: map StockCode -> ProductKey
-    prod_rows = con.execute(text(f"SELECT ProductKey, StockCode FROM {SCHEMA}.dimproduct")).fetchall()
-    product_map = {str(r[1]).strip(): int(r[0]) for r in prod_rows}
-
-    # DimDate: map DateKey -> DateKey (eksisterer allerede)
-    date_rows = con.execute(text(f"SELECT DateKey FROM {SCHEMA}.dimdate")).fetchall()
-    date_keys = set([int(r[0]) for r in date_rows])
-
-    # DimGeography: map Country -> GeographyKey
-    geo_rows = con.execute(text(f"SELECT GeographyKey, Country FROM {SCHEMA}.dimgeography")).fetchall()
-    geography_map = {str(r[1]).strip(): int(r[0]) for r in geo_rows}
-
-print(f"👥 DimCustomer keys loaded: {len(customer_keys)}")
-print(f"📦 DimProduct map entries : {len(product_map)}")
-print(f"📅 DimDate keys loaded    : {len(date_keys)}")
-print(f"🗺️  DimGeography entries  : {len(geography_map)}")
+dim_product = df[["StockCode", "Description"]].drop_duplicates().reset_index(drop=True)
 
 # ---------------------------------------------------------------
-# 7️⃣ Map foreign keys
+# 6️⃣ Derive Product Category
 # ---------------------------------------------------------------
-print("🗝️ Mapping foreign keys...")
+def derive_category(desc: str) -> str:
+    desc = desc.lower()
+    if any(word in desc for word in ["bag", "wallet", "purse"]):
+        return "Accessories"
+    elif any(word in desc for word in ["mug", "cup", "plate", "bowl", "glass"]):
+        return "Houseware"
+    elif any(word in desc for word in ["toy", "game", "puzzle"]):
+        return "Toys"
+    elif any(word in desc for word in ["candle", "lamp", "light"]):
+        return "Home Decor"
+    elif any(word in desc for word in ["christmas", "xmas", "tree", "ornament"]):
+        return "Seasonal"
+    else:
+        return "General"
 
-# CustomerKey (direkte fra CustomerID hvis finnes i dim)
-df["CustomerKey"] = df["CustomerID"].astype("Int64")
-
-# ProductKey via StockCode
-df["ProductKey"] = df["StockCode"].map(product_map)
-
-# GeographyKey via Country
-df["GeographyKey"] = df["Country"].map(geography_map)
-
-# Valider at nøkler finnes
-before = len(df)
-
-missing_customer = df["CustomerKey"].isna() | (~df["CustomerKey"].astype("Int64").isin(pd.Series(list(customer_keys), dtype="Int64")))
-missing_product  = df["ProductKey"].isna()
-missing_date     = ~df["DateKey"].isin(date_keys)
-missing_geo      = df["GeographyKey"].isna()
-
-df_invalid = df[missing_customer | missing_product | missing_date | missing_geo].copy()
-df_valid   = df[~(missing_customer | missing_product | missing_date | missing_geo)].copy()
-
-print(f"🧪 Total rows: {before}")
-print(f"✅ Valid rows for insert: {len(df_valid)}")
-print(f"⚠️  Dropped rows (missing FK): {len(df_invalid)}")
-
-if len(df_invalid) > 0:
-    # Oppgi noen årsaker
-    print("🔎 Missing breakdown:")
-    print(f"  - Missing CustomerKey : {missing_customer.sum()}")
-    print(f"  - Missing ProductKey  : {missing_product.sum()}")
-    print(f"  - Missing DateKey     : {missing_date.sum()}")
-    print(f"  - Missing GeographyKey: {missing_geo.sum()}")
+dim_product["Category"] = dim_product["Description"].apply(derive_category)
 
 # ---------------------------------------------------------------
-# 8️⃣ Prepare FactSales payload
+# 7️⃣ Add Surrogate Key
 # ---------------------------------------------------------------
-print("📦 Preparing FactSales rows...")
+dim_product["ProductKey"] = range(1, len(dim_product) + 1)
 
-facts = df_valid[[
-    "Invoice", "CustomerKey", "ProductKey", "DateKey", "GeographyKey",
-    "Quantity", "UnitPrice", "Revenue"
-]].copy()
-
-facts.rename(columns={
-    "Invoice": "InvoiceNr"
-}, inplace=True)
-
-# Sikre riktige typer
-facts["InvoiceNr"]   = facts["InvoiceNr"].astype(str)
-facts["CustomerKey"] = facts["CustomerKey"].astype(int)
-facts["ProductKey"]  = facts["ProductKey"].astype(int)
-facts["DateKey"]     = facts["DateKey"].astype(int)
-facts["GeographyKey"]= facts["GeographyKey"].astype(int)
-facts["Quantity"]    = facts["Quantity"].astype(int)
-facts["UnitPrice"]   = facts["UnitPrice"].astype(float)
-facts["Revenue"]     = facts["Revenue"].astype(float)
+print(f"🧱 Prepared DimProduct with {len(dim_product)} unique products")
 
 # ---------------------------------------------------------------
-# 9️⃣ Create FactSales table if needed
+# 8️⃣ Create Table in PostgreSQL
 # ---------------------------------------------------------------
 with engine.begin() as con:
     con.execute(text(f"""
-        CREATE TABLE IF NOT EXISTS {SCHEMA}.factsales (
-            SalesKey SERIAL PRIMARY KEY,
-            InvoiceNr VARCHAR(20),
-            CustomerKey INT REFERENCES {SCHEMA}.dimcustomer(CustomerKey),
-            ProductKey INT REFERENCES {SCHEMA}.dimproduct(ProductKey),
-            DateKey INT REFERENCES {SCHEMA}.dimdate(DateKey),
-            GeographyKey INT REFERENCES {SCHEMA}.dimgeography(GeographyKey),
-            Quantity INT,
-            UnitPrice NUMERIC(10,2),
-            Revenue NUMERIC(12,2)
+        CREATE TABLE IF NOT EXISTS {SCHEMA}.dimproduct (
+            ProductKey INT PRIMARY KEY,
+            StockCode VARCHAR(20),
+            Description TEXT,
+            Category VARCHAR(50)
         );
     """))
-print("📁 Table factsales ready")
+print("📁 Table dimproduct ready in PostgreSQL")
 
 # ---------------------------------------------------------------
-# 🔟 Insert rows in batches
+# 9️⃣ Insert or Update Records
 # ---------------------------------------------------------------
-print("⬆️ Inserting rows into factsales...")
-
-BATCH_SIZE = 5000
-rows = facts.to_dict(orient="records")
-total = len(rows)
-inserted = 0
-
 insert_sql = text(f"""
-    INSERT INTO {SCHEMA}.factsales
-    (InvoiceNr, CustomerKey, ProductKey, DateKey, GeographyKey, Quantity, UnitPrice, Revenue)
-    VALUES
-    (:InvoiceNr, :CustomerKey, :ProductKey, :DateKey, :GeographyKey, :Quantity, :UnitPrice, :Revenue)
+    INSERT INTO {SCHEMA}.dimproduct (ProductKey, StockCode, Description, Category)
+    VALUES (:ProductKey, :StockCode, :Description, :Category)
+    ON CONFLICT (ProductKey)
+    DO UPDATE SET
+        StockCode = EXCLUDED.StockCode,
+        Description = EXCLUDED.Description,
+        Category = EXCLUDED.Category;
 """)
 
 with engine.begin() as con:
-    for i in range(0, total, BATCH_SIZE):
-        chunk = rows[i:i+BATCH_SIZE]
-        con.execute(insert_sql, chunk)
-        inserted += len(chunk)
-        print(f"   → Inserted {inserted}/{total}")
+    con.execute(insert_sql, dim_product.to_dict(orient="records"))
 
-print(f"✅ Inserted {inserted} FactSales rows successfully")
+print(f"✅ Transferred {len(dim_product)} records to DimProduct successfully")
 
 # ---------------------------------------------------------------
-# 1️⃣1️⃣ Verify counts
+# 🔍 Verify in Database
 # ---------------------------------------------------------------
 with engine.connect() as con:
-    cnt = con.execute(text(f"SELECT COUNT(*) FROM {SCHEMA}.factsales")).scalar()
-    print(f"📊 PostgreSQL now has {cnt} rows in factsales")
+    count = con.execute(text(f"SELECT COUNT(*) FROM {SCHEMA}.dimproduct;")).scalar()
+    print(f"📊 PostgreSQL now has {count} rows in dimproduct")
 
-print("🎉 ETL process for FactSales completed successfully!")
+print("🎉 ETL process for DimProduct completed successfully!")
